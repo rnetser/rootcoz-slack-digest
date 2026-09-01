@@ -19,9 +19,11 @@ from rootcoz_slack_digest.jenkins_miss_check import (
 )
 from rootcoz_slack_digest.models import (
     AppConfig,
+    DigestConfig,
     JenkinsConfig,
     JenkinsMissCheckConfig,
     JobRow,
+    MessageConfig,
     SlackTargetConfig,
     Target,
 )
@@ -308,6 +310,14 @@ def test_gating_name_and_label_filters() -> None:
         client.close()
 
 
+def test_scope_tier_display_preserves_single_empty_scope() -> None:
+    from rootcoz_slack_digest.jenkins_digest import _scope_tier_display
+
+    cfg = AppConfig(jenkins=JenkinsConfig(miss_check=JenkinsMissCheckConfig(scopes=[""])))
+
+    assert _scope_tier_display(cfg) == ""
+
+
 def test_miss_rows_merged_into_digest_table() -> None:
     row = jenkins_build_to_job_row(
         _build(rootcoz_url="https://rootcoz.example/results/x", bundle="v4.20.1"),
@@ -341,6 +351,8 @@ class _FakeJenkins:
 
 
 class _RaisingRootcoz(FakeRootcozClient):
+    supports_required_tags = True
+
     def fetch_job_rows(self, *args: object, **kwargs: object) -> list[JobRow]:
         del args, kwargs
         msg = "rootcoz down"
@@ -425,6 +437,107 @@ def test_miss_rows_merged_into_same_table_per_team() -> None:
     assert "present" in cell_texts
 
 
+def test_required_tags_suppress_unverifiable_jenkins_miss_rows() -> None:
+    cfg = _cfg_miss_enabled().model_copy(
+        update={"digest": DigestConfig(required_tags=["source-a", "source-b"])}
+    )
+    rootcoz_rows = [
+        JobRow(
+            job_id="1",
+            job_name="verified-rootcoz-job",
+            team="virt-node",
+            tier="gating",
+            failure_count=1,
+            reviewed_count=0,
+            build_number=1,
+            jenkins_url="https://jenkins.example/job/verified-rootcoz-job/1/",
+            rootcoz_url="https://rootcoz.example/results/1",
+        )
+    ]
+    result = run_digest(
+        cfg,
+        dry_run=True,
+        date_from=date(2026, 7, 27),
+        date_to=date(2026, 8, 2),
+        targets=[Target(team="virt-node", slack=SlackTargetConfig(channel="C1"))],
+        rootcoz_client=FakeRootcozClient(unreviewed=rootcoz_rows, all_jobs=rootcoz_rows),
+        jenkins_client=_FakeJenkins(
+            [_build(name="unverifiable-jenkins-miss", number=9, team="virt-node")]
+        ),  # type: ignore[arg-type]
+    )
+
+    blob = str(result.payload)
+    assert "verified-rootcoz-job" in blob
+    assert "unverifiable-jenkins-miss" not in blob
+    assert "required rootcoz tags cannot be verified" in blob
+    assert [row.job_name for row in result.rows] == ["verified-rootcoz-job"]
+
+
+def test_required_tags_suppress_unverifiable_jenkins_fallback_rows() -> None:
+    cfg = _cfg_miss_enabled().model_copy(
+        update={"digest": DigestConfig(required_tags=["source-a", "source-b"])}
+    )
+    result = run_digest(
+        cfg,
+        dry_run=True,
+        date_from=date(2026, 7, 27),
+        date_to=date(2026, 8, 2),
+        targets=[Target(team="virt-node", slack=SlackTargetConfig(channel="C1"))],
+        rootcoz_client=_RaisingRootcoz(),
+        jenkins_client=_FakeJenkins(
+            [_build(name="unverifiable-fallback-job", number=9, team="virt-node")]
+        ),  # type: ignore[arg-type]
+    )
+
+    blob = str(result.payload)
+    assert "unverifiable-fallback-job" not in blob
+    assert "rootcoz unavailable" in blob
+    assert "required rootcoz tags cannot be verified" in blob
+    assert result.rows == []
+
+
+def test_required_tags_fallback_uses_custom_header_and_excluded_versions() -> None:
+    cfg = _cfg_miss_enabled().model_copy(
+        update={
+            "digest": DigestConfig(
+                required_tags=["source-a", "source-b"],
+                exclude_versions=["4.18", "4.19"],
+            ),
+            "message": MessageConfig(
+                header_template=("CUSTOM {lanes} | {week_label}{excluded_versions}{mention_suffix}")
+            ),
+        }
+    )
+
+    result = run_digest(
+        cfg,
+        dry_run=True,
+        date_from=date(2026, 7, 27),
+        date_to=date(2026, 8, 2),
+        targets=[
+            Target(
+                team="virt-node",
+                slack=SlackTargetConfig(channel="C1", usergroup="group"),
+            )
+        ],
+        usergroup_resolver=StaticUsergroupResolver({"group": "S1"}),
+        rootcoz_client=_RaisingRootcoz(),
+        jenkins_client=_FakeJenkins([_build(team="virt-node")]),  # type: ignore[arg-type]
+    )
+
+    payload = result.payload
+    assert isinstance(payload, list)
+    header_block = payload[0]
+    header_text = header_block.get("text")
+    assert isinstance(header_text, dict)
+    rendered_header = header_text.get("text")
+    assert isinstance(rendered_header, str)
+    assert (
+        rendered_header
+        == "CUSTOM gating | Jul 27 – Aug 02, 2026 (excl. 4.18, 4.19) — <!subteam^S1>"
+    )
+
+
 def test_jenkins_down_adds_comment_still_digest() -> None:
     cfg = _cfg_miss_enabled()
     rows = [
@@ -484,9 +597,7 @@ def test_celebration_fetch_all_jobs_failure_triggers_jenkins_fallback() -> None:
             raise httpx.ConnectError(msg)
 
     cfg = _cfg_miss_enabled()
-    jenkins = _FakeJenkins(
-        [_build(name="gate-job", number=9, team="virt-node", rootcoz_url="")]
-    )
+    jenkins = _FakeJenkins([_build(name="gate-job", number=9, team="virt-node", rootcoz_url="")])
     result = run_digest(
         cfg,
         dry_run=True,

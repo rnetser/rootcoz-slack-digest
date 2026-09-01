@@ -24,11 +24,25 @@ from rootcoz_slack_digest.slack_format import (
 
 logger = logging.getLogger(__name__)
 
+_COMMENT_MISSES_UNVERIFIABLE = (
+    "_⚠️ Jenkins miss rows omitted because required rootcoz tags cannot be verified._"
+)
+_COMMENT_FALLBACK_UNVERIFIABLE = (
+    "_⚠️ rootcoz unavailable — Jenkins-only build details omitted because required "
+    "rootcoz tags cannot be verified._"
+)
+
 
 def scope_tier(cfg: AppConfig) -> str:
     """Display tier for Jenkins-sourced rows (first configured scope)."""
     scopes = cfg.jenkins.miss_check.scopes
     return scopes[0] if scopes else "gating"
+
+
+def _scope_tier_display(cfg: AppConfig) -> str:
+    """Display all configured Jenkins scopes."""
+    scopes = cfg.jenkins.miss_check.scopes
+    return ", ".join(scopes) if scopes else "gating"
 
 
 def filter_rows(rows: list[JobRow], cfg: AppConfig) -> list[JobRow]:
@@ -82,13 +96,18 @@ def annotate_slack_with_misses(
             updated.append(tr)
             continue
         team_misses = builds_for_team(misses, tr.target.team)
+        misses_unverifiable = bool(team_misses and cfg.digest.required_tags)
         # Filter excluded patterns before capping so max_miss_rows applies to
         # rows that would actually be shown.
-        miss_rows = filter_rows(
-            [jenkins_build_to_job_row(b, tier=tier, rootcoz_missing=True) for b in team_misses],
-            cfg,
-        )[: mc.max_miss_rows]
+        miss_rows = []
+        if not misses_unverifiable:
+            miss_rows = filter_rows(
+                [jenkins_build_to_job_row(b, tier=tier, rootcoz_missing=True) for b in team_misses],
+                cfg,
+            )[: mc.max_miss_rows]
         payload = tr.payload
+        if misses_unverifiable:
+            payload = append_slack_comment(payload, _COMMENT_MISSES_UNVERIFIABLE)
         rows = tr.rows
         total_jobs = tr.total_jobs
         celebration_jobs = tr.celebration_jobs
@@ -177,21 +196,47 @@ def build_jenkins_fallback_targets(
     unmapped_note = format_unmapped_teams_text([b.team_display for b in unmapped_builds(builds)])
     for target in targets:
         team_builds = builds_for_team(builds, target.team)
-        rows = [
-            jenkins_build_to_job_row(
-                b,
-                tier=tier,
-                rootcoz_missing=not b.rootcoz_url,
-            )
-            for b in team_builds
-        ]
-        rows = filter_rows(rows, cfg)
+        if cfg.digest.required_tags:
+            rows = []
+        else:
+            rows = [
+                jenkins_build_to_job_row(
+                    b,
+                    tier=tier,
+                    rootcoz_missing=not b.rootcoz_url,
+                )
+                for b in team_builds
+            ]
+            rows = filter_rows(rows, cfg)
         all_rows.extend(rows)
         usergroup = target.slack.usergroup if target.slack is not None else ""
         mention = ""
         if cfg.message.include_mentions and usergroup and resolver is not None:
             mention = mention_for_handle(resolver, usergroup)
-        if rows:
+        mention_suffix = f" — {mention}" if mention else ""
+        payload: list[dict[str, object]] | str
+        if cfg.digest.required_tags:
+            tier_display = _scope_tier_display(cfg)
+            excluded_versions = (
+                f" (excl. {', '.join(cfg.digest.exclude_versions)})"
+                if cfg.digest.exclude_versions
+                else ""
+            )
+            text = _safe_format(
+                cfg.message.header_template,
+                "header",
+                week_label=window.label,
+                mention_suffix=mention_suffix,
+                mention=mention,
+                lanes=tier_display,
+                excluded_versions=excluded_versions,
+            )
+            if cfg.message.format is MessageFormat.BLOCKS:
+                payload = [{"type": "section", "text": {"type": "mrkdwn", "text": text}}]
+            else:
+                payload = text
+            payload = append_slack_comment(payload, _COMMENT_FALLBACK_UNVERIFIABLE)
+        elif rows:
             payload = build_message(
                 window=window,
                 rows=rows,
@@ -204,12 +249,7 @@ def build_jenkins_fallback_targets(
                 excluded_versions=cfg.digest.exclude_versions or None,
             )
         else:
-            mention_suffix = f" — {mention}" if mention else ""
-            tier_display = (
-                ", ".join(cfg.jenkins.miss_check.scopes)
-                if cfg.jenkins.miss_check.scopes
-                else "gating"
-            )
+            tier_display = _scope_tier_display(cfg)
             text = _safe_format(
                 cfg.message.celebration_no_failures_template,
                 "celebration_no_failures",
@@ -225,7 +265,11 @@ def build_jenkins_fallback_targets(
                 payload = [{"type": "section", "text": {"type": "mrkdwn", "text": text}}]
             else:
                 payload = text
-        payload = append_slack_comment(payload, comment_rootcoz_down(cfg.jenkins.miss_check.scopes))
+        if not cfg.digest.required_tags:
+            payload = append_slack_comment(
+                payload,
+                comment_rootcoz_down(cfg.jenkins.miss_check.scopes),
+            )
         if unmapped_note and target.slack is not None:
             payload = append_slack_comment(payload, unmapped_note)
             unmapped_note = ""  # only first Slack target

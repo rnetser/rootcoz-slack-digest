@@ -53,6 +53,31 @@ Jenkins credentials: `JENKINS_USER` / `JENKINS_TOKEN` (Secret). Non-secrets:
   `date_from`/`date_to`, `review_status=not_reviewed`, and `limit=0`. Multiple digest
   `tiers` are queried as separate `label=` requests and merged (OR); the API ANDs
   multiple labels in one request.
+- **Tag filtering:** `[digest].include_tags` keeps a job when any configured value is a
+  substring of any job tag (OR). `[digest].required_tags` keeps a job only when every
+  configured value is present as a complete tag (exact AND); all configured source or
+  provenance tags are required. Empty lists disable their filter; when both filters are
+  configured, jobs must pass both. Both comparisons are literal and case-sensitive;
+  configured values and job tags are not whitespace-trimmed. Configured tag filters
+  fail closed unless the resolved tag field is a list containing only strings. This
+  tightens the existing `include_tags`
+  behavior for malformed API payloads: non-list tag data and lists containing non-string
+  values are rejected rather than coerced while that filter is active. The same filters
+  apply to unreviewed digest rows and all-jobs celebration rows. Jenkins-only outage
+  fallback and miss rows are suppressed when `required_tags` is non-empty because
+  Jenkins cannot verify rootcoz tags; Slack retains an explanatory outage or omitted-miss
+  notice. The required-tags/rootcoz-down suppression message still renders
+  `[message].header_template` with its standard placeholders, including `week_label`,
+  `lanes`, `excluded_versions`, `mention`, and `mention_suffix`.
+- **Injected rootcoz data sources:** the `RootcozDataSource` required-tags keyword is an
+  opt-in capability migration. Legacy injected sources and their original fetch signatures
+  continue to work unchanged only while `[digest].required_tags` is empty. Every capable
+  concrete implementation must declare `supports_required_tags = True` directly on its
+  class; an inherited marker is not sufficient. With non-empty `required_tags`, a missing
+  class-local declaration raises `RootcozDataSourceConfigurationError` before any fetch.
+  Offline `run_digest(rows=...)` input is also rejected before rendering because `JobRow`
+  does not retain the raw tags needed for verification; it remains compatible while
+  `required_tags` is empty.
 - **Job links:** rootcoz `/results/{job_id}`; Jenkins URLs from the API response
   (`jenkins_url` / `build_url`)
 - **Routing:** `TARGETS` JSON maps each team to optional Slack (`channel` + `usergroup`)
@@ -64,6 +89,7 @@ Jenkins credentials: `JENKINS_USER` / `JENKINS_TOKEN` (Secret). Non-secrets:
 |------|--------|
 | Cron | `[schedule] cron` is a sync marker — CronJob `spec.schedule` triggers runs; week window is always UTC |
 | Columns | `[digest] columns` ordered list |
+| Job tags | `[digest] include_tags` (substring/OR), `required_tags` (exact/AND) |
 | Message | `[message] format` + templates |
 | Email SMTP | `[email]` host/port/from/tls; delivery toggled with `enabled` |
 

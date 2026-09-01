@@ -31,9 +31,18 @@ exclude_labels = []
 exclude_job_patterns = ["s390x"]
 # Exclude jobs with these metadata.version values.
 exclude_versions = ["4.99", "5.99"]
-# Only include jobs whose tags contain at least one of these values.
-# Empty = no filter. Example: filter by trigger source.
+# Substring/OR filter: include a job when any value occurs within any job tag.
+# Matching is literal and case-sensitive; whitespace is not trimmed. Empty = no filter.
 include_tags = []
+# Exact/AND filter: include a job only when every value is a complete job tag.
+# Matching is literal and case-sensitive; whitespace is not trimmed.
+# Empty = no filter. Generic/local configuration leaves this disabled.
+required_tags = []
+# Opt-in workflow-specific example (Jenkins source/provenance tags):
+# required_tags = ["rootcoz-jenkins-bot", "jenkins-auto-triggered"]
+# Replace these tags with the values for your workflow, or clear the setting back to
+# required_tags = [] when the workflow does not provide verifiable source tags.
+# Strict required tags suppress unverifiable Jenkins-only fallback/miss detail rows.
 
 [message]
 format = "blocks" # blocks | mrkdwn | plain

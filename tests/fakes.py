@@ -19,6 +19,8 @@ class StaticUsergroupResolver:
 class FakeRootcozClient:
     """In-memory rootcoz client for celebration / empty-unreviewed paths."""
 
+    supports_required_tags = True
+
     def __init__(
         self,
         *,
@@ -37,8 +39,9 @@ class FakeRootcozClient:
         exclude_labels: list[str] | None = None,
         exclude_versions: list[str] | None = None,
         include_tags: list[str] | None = None,
+        required_tags: list[str] | None = None,
     ) -> list[JobRow]:
-        del window, labels, exclude_labels, exclude_versions, include_tags
+        del window, labels, exclude_labels, exclude_versions, include_tags, required_tags
         return [r for r in self.unreviewed if not team or r.team == team]
 
     def fetch_all_jobs(
@@ -50,8 +53,9 @@ class FakeRootcozClient:
         exclude_labels: list[str] | None = None,
         exclude_versions: list[str] | None = None,
         include_tags: list[str] | None = None,
+        required_tags: list[str] | None = None,
     ) -> list[JobRow]:
-        del window, labels, exclude_labels, exclude_versions, include_tags
+        del window, labels, exclude_labels, exclude_versions, include_tags, required_tags
         return [r for r in self.all_jobs if not team or r.team == team]
 
     def close(self) -> None:

@@ -23,7 +23,13 @@ data:
     exclude_labels = ["REPLACE"]
     exclude_job_patterns = ["REPLACE"]
     exclude_versions = ["REPLACE"]
-    include_tags = ["REPLACE"]
+    # include_tags is substring/OR; required_tags is exact/AND. Empty = no filter.
+    # Both match literally and case-sensitively; whitespace is not trimmed.
+    include_tags = []
+    # WARNING: These source tags are environment/workflow-specific; replace or clear them
+    # when not applicable. Enabling required_tags omits unverifiable Jenkins-only
+    # miss/fallback detail rows.
+    required_tags = ["REPLACE_REQUIRED_TAG", "REPLACE_REQUIRED_TAG_2"]
 
     [message]
     format = "blocks"

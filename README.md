@@ -55,8 +55,20 @@ cron = "0 10 * * 0"
 
 [digest]
 columns = ["job_name", "bundle", "reviewed", "rootcoz"]
-# Also: exclude_labels, exclude_job_patterns, exclude_versions, include_tags,
+# Substring match with OR semantics: any configured value may match within any job tag.
+include_tags = []
+# Exact match with AND semantics: all listed values are required as complete job tags.
+# Leave empty for generic/local configuration.
+required_tags = []
+# Also: exclude_labels, exclude_job_patterns, exclude_versions,
 # sort_by, max_rows, tiers (default: ["gating"])
+
+# Opt-in workflow-specific example (Jenkins source/provenance tags):
+# [digest]
+# required_tags = ["rootcoz-jenkins-bot", "jenkins-auto-triggered"]
+# Replace these tags with the values for your workflow, or clear the setting back to
+# required_tags = [] when the workflow does not provide verifiable source tags.
+# Strict required tags suppress unverifiable Jenkins-only fallback/miss detail rows.
 
 [message]
 format = "blocks"           # blocks | mrkdwn | plain
@@ -72,8 +84,18 @@ enabled = false
 
 See `config/config.example.toml` for all keys (columns, message templates, tiers,
 `exclude_labels`, `exclude_job_patterns`, `exclude_versions`, `include_tags`,
-celebration templates, `email_subject_template`, `bundle_pattern`, `default_tier`,
-and more).
+`required_tags`, celebration templates, `email_subject_template`, `bundle_pattern`,
+`default_tier`, and more). Empty tag lists disable their filter. If both tag filters
+are configured, a job must pass both. Both filters compare literal, case-sensitive
+values and preserve whitespace without trimming it. Configured tag filters fail closed
+unless the rootcoz tag field is a list containing only strings. This tightens the existing
+`include_tags` behavior for malformed API payloads: while that filter is active,
+non-list tag data and lists containing non-string values are rejected rather than
+coerced. Jenkins-only fallback and miss rows are omitted when `required_tags` is
+non-empty because Jenkins cannot verify those tags; the Slack payload retains an
+explanatory outage or omission notice. Likewise, offline `run_digest(rows=...)` input is
+rejected when `required_tags` is non-empty because `JobRow` does not retain verifiable
+raw tags; injected rows remain supported when `required_tags` is empty.
 Team routing is via `TARGETS`, not `[digest]` config.
 
 ## Mentions (no people lists in git)

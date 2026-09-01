@@ -6,6 +6,7 @@ import json
 import logging
 import os
 from datetime import date
+from typing import cast
 
 import httpx
 from pydantic import ValidationError
@@ -36,7 +37,12 @@ from rootcoz_slack_digest.models import (
     Target,
     WeekWindow,
 )
-from rootcoz_slack_digest.rootcoz_client import RootcozClient
+from rootcoz_slack_digest.rootcoz_client import (
+    LegacyRootcozDataSource,
+    RootcozClient,
+    RootcozDataSource,
+    RootcozDataSourceConfigurationError,
+)
 from rootcoz_slack_digest.slack_client import SlackClient
 from rootcoz_slack_digest.slack_format import (
     COMMENT_BOTH_DOWN,
@@ -134,6 +140,19 @@ def _target_label(target: Target) -> str:
     return target.team
 
 
+def _required_tags_data_source(
+    client: RootcozDataSource | LegacyRootcozDataSource,
+) -> RootcozDataSource:
+    """Require a class-local capability declaration for ``digest.required_tags``."""
+    if vars(type(client)).get("supports_required_tags") is not True:
+        msg = (
+            "digest.required_tags is configured, but the injected rootcoz data source "
+            "does not support required tag filtering"
+        )
+        raise RootcozDataSourceConfigurationError(msg)
+    return cast(RootcozDataSource, client)
+
+
 def run_digest(
     config: AppConfig,
     *,
@@ -143,7 +162,7 @@ def run_digest(
     rows: list[JobRow] | None = None,
     targets: list[Target] | None = None,
     usergroup_resolver: UsergroupResolver | None = None,
-    rootcoz_client: RootcozClient | None = None,
+    rootcoz_client: RootcozDataSource | LegacyRootcozDataSource | None = None,
     jenkins_client: JenkinsClient | None = None,
     slack_client: SlackClient | None = None,
     email_client: EmailClient | None = None,
@@ -151,14 +170,25 @@ def run_digest(
     """Query rootcoz API for the week, format the message, optionally post.
 
     When ``rows`` is provided, rootcoz is not contacted (tests / offline render).
+    This mode is rejected when ``required_tags`` is configured because ``JobRow``
+    does not retain the raw tags needed to verify that filter.
     Message content always comes from API job rows — never from HTML report URLs.
     Each ``Target`` gets a team-filtered digest delivered via Slack and/or email.
     Live runs fetch once per target with server-side team/label filters.
 
     When ``jenkins.miss_check`` is enabled, Slack payloads may gain a miss section
     or down-path comments. Credentials and hosts come from env / config only.
+    Legacy injected rootcoz data sources are accepted only when ``required_tags``
+    is empty; each capable concrete class must directly advertise
+    ``supports_required_tags = True`` rather than inherit the marker.
     """
     cfg = apply_env_overrides(config)
+    if rows is not None and cfg.digest.required_tags:
+        msg = (
+            "digest.required_tags cannot be used with injected rows because JobRow raw tags "
+            "cannot be verified"
+        )
+        raise RootcozDataSourceConfigurationError(msg)
     logger.info(
         "Digest schedule (CronJob must match): cron=%r timezone=%r",
         cfg.schedule.cron,
@@ -217,7 +247,7 @@ def run_digest(
     rootcoz_failed = False
 
     own_rootcoz = False
-    client: RootcozClient | None = None
+    client: RootcozDataSource | LegacyRootcozDataSource | None = None
     try:
         if rows is not None:
             for target in resolved_targets:
@@ -238,16 +268,30 @@ def run_digest(
         else:
             own_rootcoz = rootcoz_client is None
             client = rootcoz_client or RootcozClient(cfg.rootcoz)
+            required_tags_client = (
+                _required_tags_data_source(client) if cfg.digest.required_tags else None
+            )
             for target in resolved_targets:
                 try:
-                    target_rows = client.fetch_job_rows(
-                        window,
-                        team=target.team,
-                        labels=api_labels or None,
-                        exclude_labels=cfg.digest.exclude_labels or None,
-                        exclude_versions=cfg.digest.exclude_versions or None,
-                        include_tags=cfg.digest.include_tags or None,
-                    )
+                    if required_tags_client is not None:
+                        target_rows = required_tags_client.fetch_job_rows(
+                            window,
+                            team=target.team,
+                            labels=api_labels or None,
+                            exclude_labels=cfg.digest.exclude_labels or None,
+                            exclude_versions=cfg.digest.exclude_versions or None,
+                            include_tags=cfg.digest.include_tags or None,
+                            required_tags=cfg.digest.required_tags,
+                        )
+                    else:
+                        target_rows = client.fetch_job_rows(
+                            window,
+                            team=target.team,
+                            labels=api_labels or None,
+                            exclude_labels=cfg.digest.exclude_labels or None,
+                            exclude_versions=cfg.digest.exclude_versions or None,
+                            include_tags=cfg.digest.include_tags or None,
+                        )
                 except httpx.HTTPError:
                     if use_jenkins and miss_cfg.fallback_when_rootcoz_down:
                         # Deterministic fallback for ALL targets — do not publish
@@ -504,7 +548,7 @@ def _target_results_for_rows(
     target: Target,
     target_rows: list[JobRow],
     resolver: UsergroupResolver | None,
-    client: RootcozClient | None,
+    client: RootcozDataSource | LegacyRootcozDataSource | None,
     api_labels: list[str] | None,
     injected_mode: bool,
 ) -> list[TargetResult]:
@@ -513,14 +557,25 @@ def _target_results_for_rows(
     if not target_rows:
         all_jobs: list[JobRow] = []
         if not injected_mode and client is not None:
-            all_jobs = client.fetch_all_jobs(
-                window,
-                team=target.team,
-                labels=api_labels or None,
-                exclude_labels=cfg.digest.exclude_labels or None,
-                exclude_versions=cfg.digest.exclude_versions or None,
-                include_tags=cfg.digest.include_tags or None,
-            )
+            if cfg.digest.required_tags:
+                all_jobs = _required_tags_data_source(client).fetch_all_jobs(
+                    window,
+                    team=target.team,
+                    labels=api_labels or None,
+                    exclude_labels=cfg.digest.exclude_labels or None,
+                    exclude_versions=cfg.digest.exclude_versions or None,
+                    include_tags=cfg.digest.include_tags or None,
+                    required_tags=cfg.digest.required_tags,
+                )
+            else:
+                all_jobs = client.fetch_all_jobs(
+                    window,
+                    team=target.team,
+                    labels=api_labels or None,
+                    exclude_labels=cfg.digest.exclude_labels or None,
+                    exclude_versions=cfg.digest.exclude_versions or None,
+                    include_tags=cfg.digest.include_tags or None,
+                )
             all_jobs = filter_rows(all_jobs, cfg)
         total_jobs = len(all_jobs)
 

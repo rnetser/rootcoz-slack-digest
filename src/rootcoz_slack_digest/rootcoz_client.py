@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Any
+from typing import Any, Protocol
 
 import httpx
 
@@ -12,6 +12,87 @@ from rootcoz_slack_digest.field_resolver import extract_tier, resolve_path, reso
 from rootcoz_slack_digest.models import JobRow, RootcozConfig, WeekWindow
 
 logger = logging.getLogger(__name__)
+
+
+class RootcozDataSourceConfigurationError(ValueError):
+    """Raised when a configured data source lacks a required capability."""
+
+
+class LegacyRootcozDataSource(Protocol):
+    """Pre-required_tags operations, supported only when ``required_tags`` is empty."""
+
+    def fetch_job_rows(
+        self,
+        window: WeekWindow,
+        *,
+        team: str = "",
+        labels: list[str] | None = None,
+        exclude_labels: list[str] | None = None,
+        exclude_versions: list[str] | None = None,
+        include_tags: list[str] | None = None,
+    ) -> list[JobRow]:
+        """Fetch unreviewed job rows."""
+        ...
+
+    def fetch_all_jobs(
+        self,
+        window: WeekWindow,
+        *,
+        team: str = "",
+        labels: list[str] | None = None,
+        exclude_labels: list[str] | None = None,
+        exclude_versions: list[str] | None = None,
+        include_tags: list[str] | None = None,
+    ) -> list[JobRow]:
+        """Fetch reviewed and unreviewed job rows."""
+        ...
+
+    def close(self) -> None:
+        """Release owned resources."""
+        ...
+
+
+class RootcozDataSource(Protocol):
+    """Job-row operations supporting required source-tag filtering.
+
+    Every concrete implementation must declare ``supports_required_tags = True``
+    directly on its class so orchestration can reject legacy injected clients before
+    passing the new keyword argument. Inherited declarations do not satisfy the contract.
+    """
+
+    supports_required_tags: bool
+
+    def fetch_job_rows(
+        self,
+        window: WeekWindow,
+        *,
+        team: str = "",
+        labels: list[str] | None = None,
+        exclude_labels: list[str] | None = None,
+        exclude_versions: list[str] | None = None,
+        include_tags: list[str] | None = None,
+        required_tags: list[str] | None = None,
+    ) -> list[JobRow]:
+        """Fetch unreviewed job rows."""
+        ...
+
+    def fetch_all_jobs(
+        self,
+        window: WeekWindow,
+        *,
+        team: str = "",
+        labels: list[str] | None = None,
+        exclude_labels: list[str] | None = None,
+        exclude_versions: list[str] | None = None,
+        include_tags: list[str] | None = None,
+        required_tags: list[str] | None = None,
+    ) -> list[JobRow]:
+        """Fetch reviewed and unreviewed job rows."""
+        ...
+
+    def close(self) -> None:
+        """Release owned resources."""
+        ...
 
 
 def _safe_int(value: object, default: int = 0) -> int:
@@ -23,6 +104,8 @@ def _safe_int(value: object, default: int = 0) -> int:
 
 class RootcozClient:
     """Authenticate and fetch job data from rootcoz."""
+
+    supports_required_tags = True
 
     def __init__(
         self,
@@ -89,6 +172,7 @@ class RootcozClient:
         *,
         exclude_versions: list[str] | None = None,
         include_tags: list[str] | None = None,
+        required_tags: list[str] | None = None,
     ) -> list[JobRow]:
         """Parse API JSON into JobRow list."""
         if not isinstance(payload, (list, dict)):
@@ -147,11 +231,21 @@ class RootcozClient:
 
             # Extract bundle version from tags (e.g., "v4.22.6.rhel9-9")
             raw_tags = resolve_path(job, fm.tags)
-            # Include only jobs with at least one matching tag
-            if include_tags:
-                job_tags = [str(t) for t in (raw_tags or [])]
-                if not any(it in tag for it in include_tags for tag in job_tags):
+            job_tags: list[str] = []
+            if include_tags or required_tags:
+                if not isinstance(raw_tags, list) or not all(
+                    isinstance(tag, str) for tag in raw_tags
+                ):
                     continue
+                job_tags = raw_tags
+            # Preserve include_tags substring/OR semantics.
+            if include_tags and not any(
+                included in job_tag for included in include_tags for job_tag in job_tags
+            ):
+                continue
+            # required_tags uses exact/AND semantics.
+            if required_tags and not all(required in job_tags for required in required_tags):
+                continue
             bundle = ""
             if isinstance(raw_tags, list):
                 for tag in raw_tags:
@@ -187,6 +281,7 @@ class RootcozClient:
         exclude_labels: list[str] | None = None,
         exclude_versions: list[str] | None = None,
         include_tags: list[str] | None = None,
+        required_tags: list[str] | None = None,
         include_review_status: bool,
     ) -> list[JobRow]:
         """One API request; ``labels`` sent as repeated ``label`` params (AND on server)."""
@@ -203,6 +298,7 @@ class RootcozClient:
             resp.json(),
             exclude_versions=exclude_versions,
             include_tags=include_tags,
+            required_tags=required_tags,
         )
 
     def _fetch_rows_for_labels(
@@ -214,6 +310,7 @@ class RootcozClient:
         exclude_labels: list[str] | None = None,
         exclude_versions: list[str] | None = None,
         include_tags: list[str] | None = None,
+        required_tags: list[str] | None = None,
         include_review_status: bool,
     ) -> list[JobRow]:
         """Fetch jobs for labels with OR semantics.
@@ -230,6 +327,7 @@ class RootcozClient:
                 exclude_labels=exclude_labels,
                 exclude_versions=exclude_versions,
                 include_tags=include_tags,
+                required_tags=required_tags,
                 include_review_status=include_review_status,
             )
         elif len(labels) == 1:
@@ -240,6 +338,7 @@ class RootcozClient:
                 exclude_labels=exclude_labels,
                 exclude_versions=exclude_versions,
                 include_tags=include_tags,
+                required_tags=required_tags,
                 include_review_status=include_review_status,
             )
         else:
@@ -252,6 +351,7 @@ class RootcozClient:
                     exclude_labels=exclude_labels,
                     exclude_versions=exclude_versions,
                     include_tags=include_tags,
+                    required_tags=required_tags,
                     include_review_status=include_review_status,
                 ):
                     merged[(row.job_id, row.build_number)] = row
@@ -275,6 +375,7 @@ class RootcozClient:
         exclude_labels: list[str] | None = None,
         exclude_versions: list[str] | None = None,
         include_tags: list[str] | None = None,
+        required_tags: list[str] | None = None,
     ) -> list[JobRow]:
         """Fetch jobs with server-side filtering via API query params.
 
@@ -287,6 +388,7 @@ class RootcozClient:
             exclude_labels=exclude_labels,
             exclude_versions=exclude_versions,
             include_tags=include_tags,
+            required_tags=required_tags,
             include_review_status=True,
         )
 
@@ -299,6 +401,7 @@ class RootcozClient:
         exclude_labels: list[str] | None = None,
         exclude_versions: list[str] | None = None,
         include_tags: list[str] | None = None,
+        required_tags: list[str] | None = None,
     ) -> list[JobRow]:
         """Fetch all jobs (reviewed + unreviewed) for celebration / inventory.
 
@@ -311,5 +414,6 @@ class RootcozClient:
             exclude_labels=exclude_labels,
             exclude_versions=exclude_versions,
             include_tags=include_tags,
+            required_tags=required_tags,
             include_review_status=False,
         )
